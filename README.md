@@ -23,7 +23,7 @@ npm test          # 52 unit tests, zero external dependencies
 | **Chaos scrambling** (xorshift128+) | `HKNEVC01` post-encryption permutation layer keyed by an independent `chaosSeed` |
 | **Ed25519 / HMAC-SHA256** | AWS SigV4 presigning in `storage-adapter.js` (BYOS direct-to-bucket uploads) |
 
-## `.hknevc` binary container format
+## `.evc` binary container format
 
 | Version | Magic | KDF | Layout |
 |---|---|---|---|
@@ -40,7 +40,7 @@ envelopes, `NVTOK001/002` vault-index envelopes, `NVBYOS1` storage pointers,
 - Plaintext file bytes, file names, passwords and keys **never leave the
   client**. The server stores ciphertext blobs, salted KDF envelopes and
   presigned storage URLs only.
-- Server compromise reveals: opaque `.evc`/`.hknevc` ciphertexts, SHA-256
+- Server compromise reveals: opaque `.evc` ciphertexts, SHA-256
   digests used for delivery/burn authorization, and transfer metadata
   (sizes, timestamps). No key material.
 - BYOS mode goes further: the payload lands in *your own* S3/R2 bucket; the
@@ -60,7 +60,7 @@ envelopes, `NVTOK001/002` vault-index envelopes, `NVBYOS1` storage pointers,
    # or PowerShell: Get-FileHash .\noovault-core.js -Algorithm SHA256
    ```
 
-3. **Known-answer decryption** — any `.hknevc` file produced by the site
+3. **Known-answer decryption** — any `.evc` file produced by the site
    decrypts with this module alone:
 
    ```js
