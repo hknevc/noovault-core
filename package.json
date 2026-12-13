@@ -1,7 +1,7 @@
 {
   "name": "@noologos/noovault-core",
   "version": "1.0.0",
-  "description": "NooVault zero-knowledge encryption core — AES-256-GCM, Argon2id, ECDH P-256, .hknevc/.evc containers. DOM-free ES module for Browser, Web Worker, Tauri and Node.js.",
+  "description": "NooVault zero-knowledge encryption core — AES-256-GCM, Argon2id, ECDH P-256, .evc containers. DOM-free ES module for Browser, Web Worker, Tauri and Node.js.",
   "type": "module",
   "main": "noovault-core.js",
   "exports": {

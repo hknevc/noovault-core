@@ -45,6 +45,10 @@ export const ARGON_HASHLEN = 32;
 export const ARGON_PARALLELISM = 1;
 
 export const MAGIC2 = new Uint8Array([0x48, 0x4b, 0x4e, 0x45, 0x56, 0x43, 0x30, 0x32]); // "HKNEVC02"
+/* EVC04 — güncel .evc standardı: HKNEVC02 hattıyla birebir aynı gövde
+ * (Argon2id KEK → MK zarfı → HKDF dosya anahtarları → kaos → AES-256-GCM),
+ * yalnızca sihirli bayt değişir. HKNEVC02/03 okuma yolları korunur. */
+export const MAGIC4 = new Uint8Array([0x45, 0x56, 0x43, 0x30, 0x34, 0x00, 0x00, 0x00]); // "EVC04" + NUL pad
 export const V2_KEK_SALT_LEN = 16;
 export const V2_WRAP_LEN = 32 + GCM_TAG_LEN;                                        // 48
 export const V2_FILE_HEADER_LEN = 8 + NONCE_LEN;                                    // 20
@@ -439,11 +443,18 @@ export function hasMagic2Bytes(b) {
     b[4] === MAGIC2[4] && b[5] === MAGIC2[5] && b[6] === MAGIC2[6] && b[7] === MAGIC2[7];
 }
 
+export function hasMagic4Bytes(b) {
+  return !!b && b.length > V2_FILE_HEADER_LEN && MAGIC4.every((v, i) => b[i] === v);
+}
+
+/** EVC04 veya eski HKNEVC02 — aynı gövde biçimi. */
+export function hasV2FamilyBytes(b) { return hasMagic2Bytes(b) || hasMagic4Bytes(b); }
+
 /** 48B türetir: ilk 32B AES-256 anahtarı, son 16B kaos tohumu. */
 export async function fileKeyV2(mk, id) { return hkdfDerive(mk, `${V2_INFO_FILE}${id}`, 48); }
 export async function indexKeyV2(mk) { return hkdfDerive(mk, V2_INFO_INDEX, 48); }
 
-/** v2 veri dosyası yazımı: HKNEVC02 | nonce | AES-256-GCM(kaos'lu düz bayt). */
+/** EVC04 veri dosyası yazımı: EVC04 | nonce | AES-256-GCM(kaos'lu düz bayt). */
 export async function encryptBytesV2(plainBytes, mk, id) {
   const kd = await fileKeyV2(mk, id);
   const data = plainBytes.slice();
@@ -451,7 +462,7 @@ export async function encryptBytesV2(plainBytes, mk, id) {
   const nonce = _crypto.getRandomValues(new Uint8Array(NONCE_LEN));
   const ct = await aesGcmRaw(kd.slice(0, 32), nonce, data, true);
   const out = new Uint8Array(V2_FILE_HEADER_LEN + ct.length);
-  out.set(MAGIC2, 0);
+  out.set(MAGIC4, 0);
   out.set(nonce, 8);
   out.set(ct, V2_FILE_HEADER_LEN);
   kd.fill(0);
@@ -459,9 +470,9 @@ export async function encryptBytesV2(plainBytes, mk, id) {
   return out;
 }
 
-/** v2 AES katmanını çözer; kaos geri alınmamış bayt + tohum döner. */
+/** v2/v4 AES katmanını çözer; kaos geri alınmamış bayt + tohum döner. */
 export async function aesDecryptV2(fileBytes, mk, id) {
-  if (!hasMagic2Bytes(fileBytes)) throw new Error('HKNEVC02 bekleniyor.');
+  if (!hasV2FamilyBytes(fileBytes)) throw new Error('EVC04/HKNEVC02 bekleniyor.');
   const nonce = fileBytes.slice(8, 8 + NONCE_LEN);
   const ct = fileBytes.slice(V2_FILE_HEADER_LEN);
   const kd = await fileKeyV2(mk, id);
@@ -495,7 +506,7 @@ export async function buildIndexV2Bytes(indexJsonBytes, mk, password, pepper) {
     ct = await aesGcmRaw(kd.slice(0, 32), idxNonce, payload, true);
   } finally { kd.fill(0); payload.fill(0); }
   const out = new Uint8Array(V2_INDEX_HEADER_LEN + ct.length);
-  out.set(MAGIC2, 0);
+  out.set(MAGIC4, 0);
   out.set(kekSalt, 8);
   out.set(wrapNonce, 24);
   out.set(wrapped, 36);
@@ -506,7 +517,7 @@ export async function buildIndexV2Bytes(indexJsonBytes, mk, password, pepper) {
 
 /** v2 index zarfi: {kekSalt, wrapNonce, wrapped, idxNonce, ct} ayrıştırır. */
 export function parseIndexV2Envelope(fileBytes) {
-  if (!hasMagic2Bytes(fileBytes) || fileBytes.length < V2_INDEX_HEADER_LEN + GCM_TAG_LEN) {
+  if (!hasV2FamilyBytes(fileBytes) || fileBytes.length < V2_INDEX_HEADER_LEN + GCM_TAG_LEN) {
     throw new Error('Geçersiz v2 indeks zarfı.');
   }
   return {
@@ -748,8 +759,8 @@ export async function unlockIndexV3(fileBytes, password, pepper) {
   return { index, mk };
 }
 
-/** V2 veya V3 index sihri mi? */
-export function hasIdxMagicBytes(b) { return hasMagic2Bytes(b) || hasMagic3Bytes(b); }
+/** V2/V3/V4 index sihri mi? */
+export function hasIdxMagicBytes(b) { return hasMagic4Bytes(b) || hasMagic2Bytes(b) || hasMagic3Bytes(b); }
 
 /** MK ile index aç — V2/V3 otomatik. */
 export async function openIndexAnyWithMk(fileBytes, mk) {
@@ -856,16 +867,92 @@ export const jwkPub = j => ({ kty: j.kty, crv: j.crv, x: j.x, y: j.y });
 
 /* ─── NVL transfer paketi (NVTRF1/2/3) + anahtar sarmalama ────────────────── */
 
+/* ── Hibrit PQ E2E katmanı: ECDH P-256 + ML-KEM-768 (NIST FIPS 203) ───
+ * ML-KEM çifti ECDH özel skaleri 'd'den HKDF ile deterministik türetilir —
+ * kimlik kökü aynı kalır, ikinci bir sır tutulmaz ve unwrap çağrıları
+ * ek parametre gerektirmez. Zarf: kex='ECDH-P256+ML-KEM-768-v2' + kct
+ * (alıcı KEM ct) + skct (gönderen kopya KEM ct). pq.ek'siz kayıtlara
+ * klasik v1 ECDH zarfı yazılır — tam geriye uyum. */
+export const PQ_KEX = 'ECDH-P256+ML-KEM-768-v2';
+const PQ_INFO_R = 'NooVault-Hybrid-PQ-v2';   /* alıcı zarfı */
+const PQ_INFO_S = 'NooVault-Hybrid-PQ-v2-S'; /* gönderen arşiv kopyası */
+const MLKEM_URL = './vendor/mlkem/ml-kem.mjs';
+
+let _mlkemMod = null;
+/** @noble/post-quantum ml_kem768 — tembel yüklenir (tek sefer ~10 KB). */
+export async function nvMlkem() {
+  if (!_mlkemMod) _mlkemMod = import(MLKEM_URL).then(m => m.ml_kem768);
+  return _mlkemMod;
+}
+
+/** Kimlik 'd' skalerinden deterministik ML-KEM-768 çifti (1184B ek / 2400B dk). */
+export async function nvlMlkemFromD(dBytes) {
+  const kem = await nvMlkem();
+  const seed = await hkdfDerive(dBytes, 'nv-mlkem-seed-v1', 64);
+  try { return kem.keygen(seed); } finally { seed.fill(0); }
+}
+
+/** Kayıt/lookup için public_key gövdesi — pq.ek eklenir, modül yoksa v1 döner. */
+export async function pubWithPq(jwk) {
+  const pub = jwkPub(jwk);
+  try {
+    if (jwk.d) {
+      const kp = await nvlMlkemFromD(_b64urlToU8(jwk.d));
+      pub.pq = { kem: 'ML-KEM-768', ek: u8ToB64(kp.publicKey) };
+      kp.secretKey.fill(0);
+    }
+  } catch { }
+  return pub;
+}
+
+/** eph çiftiyle pubJwk'e sarma IKM'si üretir: pq.ek varsa
+ *  ML-KEM-768 kapsülleme → 64B ikm + kct; yoksa 32B ECDH ikm. */
+async function _nvWrapIkm(eph, pubJwk) {
+  const pub = await _crypto.subtle.importKey(
+    'jwk', jwkPub(pubJwk), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const bits = new Uint8Array(await _crypto.subtle.deriveBits(
+    { name: 'ECDH', public: pub }, eph.privateKey, 256));
+  const ek = pubJwk.pq && pubJwk.pq.ek;
+  if (ek) {
+    try {
+      const kem = await nvMlkem();
+      const r = kem.encapsulate(b64ToU8(ek));
+      const ikm = new Uint8Array(64);
+      ikm.set(bits, 0); ikm.set(r.sharedSecret, 32);
+      bits.fill(0); r.sharedSecret.fill(0);
+      return { ikm, kct: r.cipherText };
+    } catch { /* KEM modülü yüklenemezse klasik zarf yazılır */ }
+  }
+  return { ikm: bits, kct: null };
+}
+
+/** Alıcı/gönderen tarafı: epk + (varsa) kct ile sarma IKM'sini yeniden üretir. */
+async function _nvUnwrapIkm(privJwk, epkJwk, kctB64) {
+  const priv = await _crypto.subtle.importKey(
+    'jwk', privJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const epk = await _crypto.subtle.importKey(
+    'jwk', epkJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const bits = new Uint8Array(await _crypto.subtle.deriveBits(
+    { name: 'ECDH', public: epk }, priv, 256));
+  if (!kctB64) return bits;
+  const kem = await nvMlkem();
+  const kp = await nvlMlkemFromD(_b64urlToU8(privJwk.d));
+  try {
+    const ss = kem.decapsulate(b64ToU8(kctB64), kp.secretKey);
+    const ikm = new Uint8Array(64);
+    ikm.set(bits, 0); ikm.set(ss, 32);
+    bits.fill(0); ss.fill(0);
+    return ikm;
+  } finally { kp.secretKey.fill(0); }
+}
+
 /** Geçici ECDH çiftiyle dosya anahtarını alıcının açık anahtarına sarar. */
 export async function nvlWrapKey(recipientPubJwk, fileKeyBytes, note, senderPubJwk, fileName) {
   const eph = await _crypto.subtle.generateKey(
     { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-  const pub = await _crypto.subtle.importKey(
-    'jwk', recipientPubJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const bits = new Uint8Array(await _crypto.subtle.deriveBits(
-    { name: 'ECDH', public: pub }, eph.privateKey, 256));
-  const wrapKey = await hkdfDerive(bits, 'nv-trf-wrap-v1', 32);
-  bits.fill(0);
+  const rw = await _nvWrapIkm(eph, recipientPubJwk);
+  const wrapKey = await hkdfDerive(rw.ikm, rw.kct ? PQ_INFO_R : 'nv-trf-wrap-v1', 32);
+  rw.ikm.fill(0);
   const iv = _crypto.getRandomValues(new Uint8Array(12));
   const ct = await aesGcmRaw(wrapKey, iv, fileKeyBytes, true);
   const env = {
@@ -873,18 +960,17 @@ export async function nvlWrapKey(recipientPubJwk, fileKeyBytes, note, senderPubJ
     epk: null,
     iv: u8ToB64(iv), ct: u8ToB64(ct)
   };
+  if (rw.kct) { env.kex = PQ_KEX; env.kct = u8ToB64(rw.kct); }
   if (note) {
     const niv = _crypto.getRandomValues(new Uint8Array(12));
     env.niv = u8ToB64(niv);
     env.nct = u8ToB64(await aesGcmRaw(wrapKey, niv, _te.encode(note), true));
   }
   if (senderPubJwk && (note || fileName)) {
-    const spub = await _crypto.subtle.importKey(
-      'jwk', senderPubJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-    const sbits = new Uint8Array(await _crypto.subtle.deriveBits(
-      { name: 'ECDH', public: spub }, eph.privateKey, 256));
-    const swk = await hkdfDerive(sbits, 'nv-trf-wrap-s1', 32);
-    sbits.fill(0);
+    const sw = await _nvWrapIkm(eph, senderPubJwk);
+    const swk = await hkdfDerive(sw.ikm, sw.kct ? PQ_INFO_S : 'nv-trf-wrap-s1', 32);
+    sw.ikm.fill(0);
+    if (sw.kct) env.skct = u8ToB64(sw.kct);
     const sniv = _crypto.getRandomValues(new Uint8Array(12));
     env.sniv = u8ToB64(sniv);
     env.snct = u8ToB64(await aesGcmRaw(swk, sniv,
@@ -902,14 +988,11 @@ export async function nvlUnwrapMeta(wrappedJson, privJwk, self) {
   const w = typeof wrappedJson === 'string' ? JSON.parse(wrappedJson) : wrappedJson;
   const ctF = self ? w.snct : w.nct, ivF = self ? w.sniv : w.niv;
   if (!w || !ctF) return { d: '', n: '' };
-  const priv = await _crypto.subtle.importKey(
-    'jwk', privJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const epk = await _crypto.subtle.importKey(
-    'jwk', w.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const bits = new Uint8Array(await _crypto.subtle.deriveBits(
-    { name: 'ECDH', public: epk }, priv, 256));
-  const wrapKey = await hkdfDerive(bits, self ? 'nv-trf-wrap-s1' : 'nv-trf-wrap-v1', 32);
-  bits.fill(0);
+  const pq = w.kex === PQ_KEX;
+  const ikm = await _nvUnwrapIkm(privJwk, w.epk, pq ? (self ? w.skct : w.kct) : null);
+  const info = pq ? (self ? PQ_INFO_S : PQ_INFO_R) : (self ? 'nv-trf-wrap-s1' : 'nv-trf-wrap-v1');
+  const wrapKey = await hkdfDerive(ikm, info, 32);
+  ikm.fill(0);
   try {
     const nb = await aesGcmRaw(wrapKey, b64ToU8(ivF), b64ToU8(ctF), false);
     const txt = _td.decode(nb);
@@ -928,14 +1011,10 @@ export async function nvlUnwrapNote(wrappedJson, privJwk, self) {
 /** Alıcı tarafı: kendi özel JWK'iyle sarmalı dosya anahtarını çözer. */
 export async function nvlUnwrapKey(wrappedJson, privJwk) {
   const w = typeof wrappedJson === 'string' ? JSON.parse(wrappedJson) : wrappedJson;
-  const priv = await _crypto.subtle.importKey(
-    'jwk', privJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const epk = await _crypto.subtle.importKey(
-    'jwk', w.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const bits = new Uint8Array(await _crypto.subtle.deriveBits(
-    { name: 'ECDH', public: epk }, priv, 256));
-  const wrapKey = await hkdfDerive(bits, 'nv-trf-wrap-v1', 32);
-  bits.fill(0);
+  const pq = w.kex === PQ_KEX && !!w.kct;
+  const ikm = await _nvUnwrapIkm(privJwk, w.epk, pq ? w.kct : null);
+  const wrapKey = await hkdfDerive(ikm, pq ? PQ_INFO_R : 'nv-trf-wrap-v1', 32);
+  ikm.fill(0);
   const fk = await aesGcmRaw(wrapKey, b64ToU8(w.iv), b64ToU8(w.ct), false);
   wrapKey.fill(0);
   return fk; // 32B dosya anahtarı
@@ -1130,7 +1209,7 @@ export async function decryptVaultFile(fileBytes, creds, accept = b => b, id = '
     if (out != null) return out;
     throw new Error('v3 içerik türü algılanamadı.');
   }
-  if (hasMagic2Bytes(fileBytes)) {
+  if (hasV2FamilyBytes(fileBytes)) {
     if (!creds.mk) throw new Error('v2 dosya için ana anahtar gerekli (oturum yok).');
     const { bytes: raw, chaosSeed } = await aesDecryptV2(fileBytes, creds.mk, id);
     for (const k of [1, 0, 2]) {
@@ -1145,15 +1224,13 @@ export async function decryptVaultFile(fileBytes, creds, accept = b => b, id = '
 }
 
 /**
- * index.evc üretir: tier 'std' → V3 (PBKDF2), aksi hâlde V2 (Argon2);
- * pkgVer 'v2' açık paket formatını korur. token verilirse NVTOK002 zarfına sarar.
+ * index.evc üretir: tüm katmanlarda EVC04 (Argon2id KEK + AES-256-GCM + kaos).
+ * tier/pkgVer parametreleri geriye dönük uyumluluk için kabul edilir, yok sayılır.
+ * token verilirse NVTOK002 zarfına sarar.
  */
-export async function createVaultIndex(indexObj, { mk, password, pepper = '', tier = 'full', pkgVer = '', token = '' } = {}) {
+export async function createVaultIndex(indexObj, { mk, password, pepper = '', token = '' } = {}) {
   const json = _te.encode(JSON.stringify(indexObj));
-  const std = tier === 'std' && pkgVer !== 'v2';
-  const body = std
-    ? await buildIndexV3Bytes(json, mk, password, pepper)
-    : await buildIndexV2Bytes(json, mk, password, pepper);
+  const body = await buildIndexV2Bytes(json, mk, password, pepper);
   return token ? tokenWrapIndex2(body, token, mk) : body;
 }
 
@@ -1246,6 +1323,17 @@ export async function selfTest() {
     const idx = await buildIndexV3Bytes(_te.encode('{"version":"1.0","items":[]}'), mk, 'p', 'q');
     const { index } = await unlockIndexV3(idx, 'p', 'q');
     if (!Array.isArray(index.items)) return false;
+
+    // EVC04: yeni yazım formatı — sihir + dosya/index gidiş-dönüşü
+    const sealed4 = await encryptBytesV2(msg, mk, 'selftest-id');
+    if (!hasMagic4Bytes(sealed4)) return false;
+    const { bytes: raw4, chaosSeed: seed4 } = await aesDecryptV2(sealed4, mk, 'selftest-id');
+    chaosUnscramble(raw4, seed4);
+    if (_td.decode(raw4) !== _td.decode(msg)) return false;
+    const idx4 = await buildIndexV2Bytes(_te.encode('{"version":"1.0","items":[]}'), mk, 'p', 'q');
+    if (!hasMagic4Bytes(idx4)) return false;
+    const r4 = await unlockIndexV2(idx4, 'p', 'q');
+    if (!Array.isArray(r4.index.items)) return false;
 
     if (mkToRecovery(mk).length < 50) return false;
     const mk2 = recoveryToMk(mkToRecovery(mk));

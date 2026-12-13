@@ -213,23 +213,49 @@ if (argon2) {
 
   const mk = rnd(32);
   const v2 = await C.encryptBytesV2(plain, mk, 'id-9');
-  ok(C.hasMagic2Bytes(v2), 'HKNEVC02 sihirli bayt');
+  ok(C.hasMagic4Bytes(v2), 'EVC04 sihirli bayt (yeni yazım)');
+  ok(td.decode(v2.slice(0, 5)) === 'EVC04', 'EVC04 sihir metni');
   const { bytes: raw, chaosSeed } = await C.aesDecryptV2(v2, mk, 'id-9');
   const c = raw.slice(); C.chaosUnscramble(c, chaosSeed);
-  u8eq(c, plain, 'V2 dosya round-trip');
+  u8eq(c, plain, 'EVC04 dosya round-trip');
+
+  // Eski HKNEVC02 salt-okunur: gövde aynı, sihir farklı — sihri geri yazarak
+  // geçerli bir v2 vektörü üretilir.
+  const legacy2 = v2.slice(); legacy2.set(C.MAGIC2, 0);
+  ok(C.hasMagic2Bytes(legacy2) && C.hasV2FamilyBytes(legacy2), 'HKNEVC02 sihirli bayt tanınır');
+  const leg = await C.aesDecryptV2(legacy2, mk, 'id-9');
+  const lc = leg.bytes.slice(); C.chaosUnscramble(lc, leg.chaosSeed);
+  u8eq(lc, plain, 'HKNEVC02 legacy dosya çözümü');
+
+  // HKNEVC03 (PBKDF2 free-tier) salt-okunur yol — yazıcı test için tutulur
+  const v3 = await C.encryptBytesV3(plain, mk, 'id-9');
+  ok(C.hasMagic3Bytes(v3), 'HKNEVC03 sihirli bayt');
+  u8eq(await C.decryptBytesV3(v3, mk, 'id-9'), plain, 'HKNEVC03 legacy dosya çözümü');
 
   const idxObj = { version: '1.0', updated_at: '', items: [{ id: 'i' }] };
   const env2 = await C.buildIndexV2Bytes(te.encode(JSON.stringify(idxObj)), mk, pw, pp);
+  ok(C.hasMagic4Bytes(env2) && C.hasIdxMagicBytes(env2), 'EVC04 index sihri');
   const { index, mk: mk3 } = await C.unlockIndexV2(env2, pw, pp);
-  eq(index.items[0].id, 'i', 'V2 index round-trip');
-  u8eq(mk3, mk, 'V2 MK unwrap');
+  eq(index.items[0].id, 'i', 'EVC04 index round-trip');
+  u8eq(mk3, mk, 'EVC04 MK unwrap');
+
+  // Eski HKNEVC02 index zarfı salt-okunur
+  const legIdx = env2.slice(); legIdx.set(C.MAGIC2, 0);
+  const lr = await C.unlockIndexV2(legIdx, pw, pp);
+  eq(lr.index.items[0].id, 'i', 'HKNEVC02 legacy index çözümü');
+  // HKNEVC03 index zarfı salt-okunur
+  const env3 = await C.buildIndexV3Bytes(te.encode(JSON.stringify(idxObj)), mk, pw, pp);
+  const r3 = await C.unlockIndexV3(env3, pw, pp);
+  eq(r3.index.items[0].id, 'i', 'HKNEVC03 legacy index çözümü');
+  const any3 = await C.unlockIndexAny(env3, pw, pp);
+  eq(any3.index.items[0].id, 'i', 'unlockIndexAny → V3 yolu');
 
   const tokEnv = await C.tokenWrapIndex2(env2, 'NV-TOK-1', mk);
   ok(C.hasTokenEnv2Bytes(tokEnv), 'NVTOK002 sihirli bayt');
   const viaMk = await C.maybeTokenUnwrap(tokEnv, '', mk);
-  ok(C.hasMagic2Bytes(viaMk), 'NVTOK002 MK yuvası açılımı');
+  ok(C.hasMagic4Bytes(viaMk), 'NVTOK002 MK yuvası açılımı');
   const viaTok = await C.maybeTokenUnwrap(tokEnv, 'NV-TOK-1', null);
-  ok(C.hasMagic2Bytes(viaTok), 'NVTOK002 token yuvası açılımı');
+  ok(C.hasMagic4Bytes(viaTok), 'NVTOK002 token yuvası açılımı');
   await C.maybeTokenUnwrap(tokEnv, 'NV-BAD', null).then(() => ok(false, 'yanlış token')).catch(() => ok(true, 'yanlış token reddedilir'));
 
   const evc = await C.createVaultIndex(idxObj, { mk, password: pw, pepper: pp, tier: 'full', token: 'NV-TOK-1' });
