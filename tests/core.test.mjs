@@ -12,18 +12,27 @@
 
 // argon2-bundled UMD Node'da `self` + erken wasm init bekler; gömülü wasm'i
 // Module.wasmBinary ile besleyerek //argon2.wasm fetch'ini atlarız.
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+// Tarayıcıda (livelab.html "tam paket" koşucusu) node:* modülleri yoktur —
+// argon2 globali sayfanın önceden yüklediği vendor/argon2-bundled.min.js'ten
+// gelir; sonuç __NVTEST_DONE kancasıyla raporlanır, process.exit çağrılmaz.
+const isNode = typeof process !== 'undefined' && !!(process.versions && process.versions.node);
 globalThis.self = globalThis;
+let readFileSync = null, fileURLToPath = null;
+if (isNode) {
+  ({ readFileSync } = await import('node:fs'));
+  ({ fileURLToPath } = await import('node:url'));
+}
 /* vendor/ konumu düz repo düzeninde ../vendor/, core/ alt-dizin
  * düzeninde ../../vendor/ olur — ikisini de sırayla dene. */
-const vendorUrl = f => ['../vendor/' + f, '../../vendor/' + f]
+const vendorUrl = f => (isNode ? ['../vendor/' + f, '../../vendor/' + f]
   .map(p => new URL(p, import.meta.url))
   .map(u => { try { return readFileSync(u) && u; } catch { return null; } })
-  .find(Boolean);
-try {
-  globalThis.Module = { wasmBinary: readFileSync(vendorUrl('argon2.wasm')) };
-} catch { /* vendor/argon2.wasm yoksa argon2 testleri atlanır */ }
+  .find(Boolean) : null);
+if (isNode) {
+  try {
+    globalThis.Module = { wasmBinary: readFileSync(vendorUrl('argon2.wasm')) };
+  } catch { /* vendor/argon2.wasm yoksa argon2 testleri atlanır */ }
+}
 
 const C = await import('../noovault-core.js');
 const S = await import('../storage-adapter.js');
@@ -46,10 +55,14 @@ const rnd = n => { // getRandomValues tek çağrıda en çok 65536 bayt verir
  * createRequire ile CJS yorumlanmasını zorlarız. */
 let argon2 = null;
 try {
-  const { createRequire } = await import('node:module');
-  const req = createRequire(import.meta.url);
-  const m = req(fileURLToPath(vendorUrl('argon2-bundled.min.js')));
-  argon2 = (m.default && m.default.hash) ? m.default : (m.argon2 || m.default || m);
+  if (isNode) {
+    const { createRequire } = await import('node:module');
+    const req = createRequire(import.meta.url);
+    const m = req(fileURLToPath(vendorUrl('argon2-bundled.min.js')));
+    argon2 = (m.default && m.default.hash) ? m.default : (m.argon2 || m.default || m);
+  } else {
+    argon2 = (globalThis.argon2 && globalThis.argon2.hash) ? globalThis.argon2 : null;
+  }
   if (argon2 && argon2.hash) {
     C.configure({ argon2 });
     const probe = await argon2.hash({ pass: 'x', salt: rnd(16), time: 1, mem: 32, hashLen: 16, parallelism: 1, type: argon2.ArgonType.Argon2id });
@@ -426,4 +439,7 @@ if (argon2) {
 ok(await C.selfTest() === true, 'core selfTest()');
 
 console.log(`\n${passed} geçti, ${failed} kaldı, ${skipped} atlandı`);
-process.exit(failed ? 1 : 0);
+if (typeof globalThis.__NVTEST_DONE === 'function') {
+  globalThis.__NVTEST_DONE({ passed, failed, skipped });
+}
+if (isNode) process.exit(failed ? 1 : 0);
