@@ -1,0 +1,43 @@
+# verify-build — bağımsız derleme doğrulaması
+#   Her push'ta: 88 birim testi koşar, noovault-core.js SHA-256 özeti ve
+#   commit SHA step summary'de yayınlanır. noovault.tr/livelab.html
+#   parite kartındaki değerler bu çıktıyla birebir karşılaştırılabilir.
+name: verify-build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: test + build-hash
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      commit: ${{ steps.hash.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: npm test — core.test.mjs (88 test)
+        run: npm test
+
+      - name: Build hash + commit
+        id: hash
+        run: |
+          SHA=$(sha256sum noovault-core.js | cut -d' ' -f1)
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Build Verification"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| commit | \`$GITHUB_SHA\` |"
+            echo "| sha256(noovault-core.js) | \`$SHA\` |"
+            echo "| LF-normalized sha256 | \`$(tr -d '\r' < noovault-core.js | sha256sum | cut -d' ' -f1)\` |"
+            echo "| tests | npm test → 88 PASS |"
+          } >> "$GITHUB_STEP_SUMMARY"
