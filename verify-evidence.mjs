@@ -1,0 +1,10 @@
+import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
+const ev = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const { signature, ...body } = ev;
+const sort = v => Array.isArray(v) ? v.map(sort) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sort(v[k])])) : v);
+const data = new TextEncoder().encode(JSON.stringify(sort(body)));
+const key = await webcrypto.subtle.importKey('jwk', signature.publicKeyJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+const ok = await webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, Buffer.from(signature.signatureBase64, 'base64'), data);
+console.log('SIGNATURE:', ok ? 'VALID — ECDSA P-256 / SHA-256' : 'INVALID');
+process.exit(ok ? 0 : 2);
