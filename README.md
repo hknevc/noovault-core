@@ -8,7 +8,7 @@ A pure, framework-agnostic **ES module**: no DOM, no `window`, no `document`.
 Runs identically in browsers, Web Workers, Tauri (desktop) and Node.js ≥18.
 
 ```
-npm test          # 52 unit tests, zero external dependencies
+npm test          # 88 unit tests, zero external dependencies
 ```
 
 ## Cryptographic primitives
@@ -66,10 +66,11 @@ envelopes, `NVTOK001/002` vault-index envelopes, `NVBYOS1` storage pointers,
 
 ## Independent verification
 
-1. `npm test` — 73 tests cover EVC04 seal/round-trip, HKNEVC01/02/03 legacy reads,, wrong-password
-   rejection, ECDH wrap/unwrap, PIN envelopes, BYOS config sealing, SigV4
-   signature chains (checked against an independent HMAC implementation)
-   and `selfTest()`.
+1. `npm test` — 88 tests in `tests/core.test.mjs` cover EVC04 seal/round-trip
+   (incl. GZIP/WEBP record-payload regression), HKNEVC01/02/03 legacy reads,
+   NVTOK002 token-envelope end-to-end, wrong-password rejection, ECDH
+   wrap/unwrap, PIN envelopes, BYOS config sealing, SigV4 signature chains
+   (checked against an independent HMAC implementation) and `selfTest()`.
 2. **Build integrity** — hash the files and compare with the signed
    manifest at `https://noovault.tr/integrity.json`:
 
