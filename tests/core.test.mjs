@@ -372,6 +372,56 @@ if (argon2) {
   u8eq(viaVf2, plain, 'decryptVaultFile EVC04 içerik (ortak hat)');
 } else skip('varyant paritesi (argon2 yok)');
 
+if (argon2) {
+  /* ── 12b. EVC04 öğe açma dalı — GZIP/WEBP yükler (decryptItem regresyonu) ──
+   * Kök neden (v1.0.14/15): ui.js decryptItem dal seçiminde yalnız
+   * hasMagic2Bytes (HKNEVC02) kontrol ediliyordu — yeni mühürlenen her
+   * dosya EVC04 olduğundan v1 parola yoluna düşüp 'Çözülemedi.' veriyordu.
+   * Doğru predikat: hasV2FamilyBytes (HKNEVC02 + EVC04). */
+  const mk = rnd(32);
+  const gz = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, ...rnd(96)]);
+  const wp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x18, 0x00, 0x00, 0x00,
+    0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, ...rnd(16)]);
+  const isGz = b => b.length > 2 && b[0] === 0x1f && b[1] === 0x8b;
+  const isImg = b => b.length >= 12 && (
+    (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[11] === 0x50) ||
+    (b[0] === 0xff && b[1] === 0xd8) || (b[0] === 0x89 && b[1] === 0x50));
+  /* decryptItem eşdeğeri: dal seçimi + aesDecryptV2 + contentVariants + accept */
+  const openItem = async (enc, id, accept) => {
+    if (C.hasMagic3Bytes(enc)) return C.decryptBytesV3(enc, mk, id);
+    if (!C.hasV2FamilyBytes(enc)) return null; // v1 yolu — bu test kapsamı dışı
+    const { bytes: raw, chaosSeed } = await C.aesDecryptV2(enc, mk, id);
+    try {
+      for await (const v of C.contentVariants(raw, chaosSeed)) {
+        if (accept(v.b)) return v.b;
+      }
+      return null;
+    } finally { chaosSeed.fill(0); }
+  };
+  for (const [label, payload, accept] of [['GZIP', gz, isGz], ['WEBP', wp, isImg]]) {
+    const enc = await C.encryptBytesV2(payload.slice(), mk, `item-${label}`);
+    ok(C.hasMagic4Bytes(enc), `${label} öğe EVC04 olarak mühürlendi`);
+    ok(!C.hasMagic2Bytes(enc) && C.hasV2FamilyBytes(enc),
+      `${label}: yalnız hasV2FamilyBytes doğru dalı seçer (hasMagic2Bytes EVC04'ü görmez)`);
+    const got = await openItem(enc, `item-${label}`, accept);
+    ok(got !== null, `${label}: kayıt varyantlardan çözüldü`);
+    u8eq(got, payload, `${label}: yük birebir geri geldi`);
+  }
+  /* NVTOK002 zarfı → index → kayıt çözümü (seal → open → decryptRecord) */
+  const token = rnd(32);
+  const idxBytes = await C.buildIndexV2Bytes(
+    te.encode(JSON.stringify({ items: [{ id: 'item-GZIP', vault_file: 'data/item-GZIP.evc' }] })),
+    mk, 'parola', 'biber');
+  const env = await C.tokenWrapIndex2(idxBytes, token, mk);
+  ok(C.hasTokenEnv2Bytes(env), 'NVTOK002 zarf sihri tanındı');
+  u8eq(await C.tokenUnwrapIndex2Token(env, token), idxBytes, 'NVTOK002 token yuvası → index');
+  u8eq(await C.tokenUnwrapIndex2Mk(env, mk), idxBytes, 'NVTOK002 mk yuvası → index');
+  const idxObj = await C.openIndexV2WithMk(await C.maybeTokenUnwrap(env, token, null), mk);
+  const got2 = await openItem(await C.encryptBytesV2(gz.slice(), mk, idxObj.items[0].id),
+    idxObj.items[0].id, isGz);
+  u8eq(got2, gz, 'NVTOK002 → seal → open → decryptRecord uçtan uca (GZIP)');
+} else skip('EVC04 GZIP/WEBP + NVTOK002 uçtan uca (argon2 yok)');
+
 /* ── 13. Öz-test ── */
 ok(await C.selfTest() === true, 'core selfTest()');
 

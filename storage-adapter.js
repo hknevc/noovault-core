@@ -60,7 +60,9 @@ export function s3Uri(path) {
  */
 export async function s3Presign(o) {
   const method = o.method || 'PUT';
-  const ttl = o.ttlSeconds || 900;
+  /* Presign ömrü en çok 15 dk — uzun ömürlü imza ele geçerse kötüye
+   * kullanım penceresi büyür; istemci ne isterse üst sınır burada. */
+  const ttl = Math.min(Math.max(30, o.ttlSeconds || 900), 900);
   const now = o.now ? new Date(o.now) : new Date();
   const host = new URL(o.endpoint).host;
   const path = '/' + s3Uri(o.bucket + '/' + o.objectKey);
@@ -123,31 +125,46 @@ export async function openByosConfig(masterKey, b64) {
  * get/del: fetch. Node/SDK ortamında dışarıdan verilebilir. */
 
 function defaultTransport() {
+  /* NooVault Desktop'ta presigned istekler WebView CORS'una takılır —
+   * NvDesktop köprüsü Rust tarafındaki origin'siz HTTP'ye delege eder. */
+  const d = () => (typeof window !== 'undefined' && window.NvDesktop) || null;
   return {
     put(url, data, onprog) {
+      const nd = d();
+      if (nd && nd.nativePut && /^https?:\/\//i.test(url)) return nd.nativePut(url, data, onprog);
       if (typeof XMLHttpRequest !== 'undefined') {
         return new Promise((res, rej) => {
           const x = new XMLHttpRequest();
           x.open('PUT', url);
           if (onprog) x.upload.onprogress = e => { if (e.lengthComputable) onprog(e.loaded / e.total); };
-          x.onload = () => (x.status >= 200 && x.status < 300) ? res() : rej(new Error('Yükleme başarısız: HTTP ' + x.status));
-          x.onerror = () => rej(new Error('Yükleme ağ hatası.'));
+          x.onload = () => (x.status >= 200 && x.status < 300) ? res() : rej(new Error('Yükleme reddedildi (HTTP ' + x.status + ').'));
+          x.onerror = () => rej(new Error('Yükleme ağ/CORS hatası (HTTP 0).'));
           x.send(data);
         });
       }
       return fetch(url, { method: 'PUT', body: data })
-        .then(r => { if (!r.ok) throw new Error('Yükleme başarısız: HTTP ' + r.status); });
+        .then(r => { if (!r.ok) throw new Error('Yükleme reddedildi (HTTP ' + r.status + ').'); });
     },
     async get(url) {
+      const nd = d();
+      if (nd && nd.nativeGet && /^https?:\/\//i.test(url)) return (await nd.nativeGet(url)).bytes;
       const r = await fetch(url);
       if (!r.ok) throw new Error('İndirme başarısız: HTTP ' + r.status);
       return new Uint8Array(await r.arrayBuffer());
     },
     async del(url) {
+      const nd = d();
+      if (nd && nd.nativeStatus && /^https?:\/\//i.test(url)) {
+        const st = await nd.nativeStatus('DELETE', url);
+        if (!((st >= 200 && st < 300) || st === 204)) throw new Error('Silme reddedildi (HTTP ' + st + ').');
+        return;
+      }
       const r = await fetch(url, { method: 'DELETE' });
       if (!r.ok && r.status !== 204) throw new Error('Silme başarısız: HTTP ' + r.status);
     },
     async head(url) {
+      const nd = d();
+      if (nd && nd.nativeStatus && /^https?:\/\//i.test(url)) return nd.nativeStatus('HEAD', url);
       const r = await fetch(url, { method: 'HEAD' });
       return r.status;
     }
