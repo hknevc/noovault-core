@@ -13,9 +13,16 @@
 // argon2-bundled UMD Node'da `self` + erken wasm init bekler; gömülü wasm'i
 // Module.wasmBinary ile besleyerek //argon2.wasm fetch'ini atlarız.
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 globalThis.self = globalThis;
+/* vendor/ konumu düz repo düzeninde ../vendor/, core/ alt-dizin
+ * düzeninde ../../vendor/ olur — ikisini de sırayla dene. */
+const vendorUrl = f => ['../vendor/' + f, '../../vendor/' + f]
+  .map(p => new URL(p, import.meta.url))
+  .map(u => { try { return readFileSync(u) && u; } catch { return null; } })
+  .find(Boolean);
 try {
-  globalThis.Module = { wasmBinary: readFileSync(new URL('../vendor/argon2.wasm', import.meta.url)) };
+  globalThis.Module = { wasmBinary: readFileSync(vendorUrl('argon2.wasm')) };
 } catch { /* vendor/argon2.wasm yoksa argon2 testleri atlanır */ }
 
 const C = await import('../noovault-core.js');
@@ -41,7 +48,7 @@ let argon2 = null;
 try {
   const { createRequire } = await import('node:module');
   const req = createRequire(import.meta.url);
-  const m = req('../vendor/argon2-bundled.min.js');
+  const m = req(fileURLToPath(vendorUrl('argon2-bundled.min.js')));
   argon2 = (m.default && m.default.hash) ? m.default : (m.argon2 || m.default || m);
   if (argon2 && argon2.hash) {
     C.configure({ argon2 });
@@ -265,7 +272,107 @@ if (argon2) {
   for (const n of ['HKNEVC01 round-trip', 'HKNEVC02 round-trip', 'V2 index', 'NVTOK002']) skip(n);
 }
 
-/* ── 12. Öz-test ── */
+/* ── 12. Paket sınır kontrolleri + BYOS doğrulama (güvenlik sertleştirme) ── */
+{
+  const fk = rnd(32);
+  const wrapBlob = async pl => {
+    const iv = rnd(12);
+    const ct = await C.aesGcmRaw(fk, iv, pl, true);
+    const b = new Uint8Array(C.TRF_MAGIC3.length + 12 + ct.length);
+    b.set(C.TRF_MAGIC3); b.set(iv, C.TRF_MAGIC3.length); b.set(ct, C.TRF_MAGIC3.length + 12);
+    return b;
+  };
+  // nl = 0xFFFFFFFF → kontrollü hata (RangeError değil)
+  {
+    const pl = new Uint8Array(16); new DataView(pl.buffer).setUint32(0, 0xFFFFFFFF, true);
+    await C.nvlOpenWithKey(await wrapBlob(pl), fk)
+      .then(() => ok(false, 'bozuk nl kabul edildi'))
+      .catch(e => ok(/bozuk|uzunluk|biçim/.test(e.message), 'NVTRF3 taşan ad uzunluğu kontrollü reddedilir'));
+  }
+  // pl çok kısa (4B) → kontrollü hata
+  await C.nvlOpenWithKey(await wrapBlob(rnd(4)), fk)
+    .then(() => ok(false, 'kısa paket kabul edildi'))
+    .catch(e => ok(/bozuk|uzunluk|biçim/.test(e.message), 'NVTRF3 kısa başlık kontrollü reddedilir'));
+  // ml taşması: nl=4, ml=devasa
+  {
+    const pl = new Uint8Array(64); const dv = new DataView(pl.buffer);
+    dv.setUint32(0, 4, true); dv.setUint32(8, 0x7FFFFFFF, true);
+    await C.nvlOpenWithKey(await wrapBlob(pl), fk)
+      .then(() => ok(false, 'bozuk ml kabul edildi'))
+      .catch(e => ok(/bozuk|uzunluk|biçim/.test(e.message), 'NVTRF3 taşan mime uzunluğu reddedilir'));
+  }
+  // v3 flags + dl taşması: geçerli nl/ml, dl = devasa
+  {
+    const pl = new Uint8Array(64); const dv = new DataView(pl.buffer);
+    dv.setUint32(0, 2, true); dv.setUint32(6, 2, true);
+    dv.setUint32(12, 1, true); dv.setUint32(16, 0x7FFFFFFF, true);
+    await C.nvlOpenWithKey(await wrapBlob(pl), fk)
+      .then(() => ok(false, 'bozuk dl kabul edildi'))
+      .catch(e => ok(/bozuk|uzunluk|biçim/.test(e.message), 'NVTRF3 taşan açıklama uzunluğu reddedilir'));
+  }
+}
+
+{
+  // BYOS — u/s alan doğrulaması
+  const fkB = rnd(32);
+  const seal = p => C.nvlSealByosPointer(p, fkB);
+  await C.nvlOpenByosPointer(await seal({ u: 'http://b.example/o', k: 'k', s: '0'.repeat(64) }), fkB)
+    .then(() => ok(false, 'http:// BYOS kabul edildi'))
+    .catch(e => ok(/https/.test(e.message), 'BYOS http:// URL reddedilir'));
+  await C.nvlOpenByosPointer(await seal({ u: 'https://127.0.0.1/o', k: 'k', s: '0'.repeat(64) }), fkB)
+    .then(() => ok(false, 'loopback BYOS kabul edildi'))
+    .catch(e => ok(/yerel|özel|localhost/i.test(e.message), 'BYOS özel/loopback hedef reddedilir'));
+  await C.nvlOpenByosPointer(await seal({ u: 'https://169.254.169.254/latest/meta', k: 'k', s: '0'.repeat(64) }), fkB)
+    .then(() => ok(false, 'metadata BYOS kabul edildi'))
+    .catch(e => ok(/yerel|özel/i.test(e.message), 'BYOS metadata IP reddedilir'));
+  await C.nvlOpenByosPointer(await seal({ u: 'https://b.example/o', k: 'k', s: 'kisa' }), fkB)
+    .then(() => ok(false, 'bozuk sha kabul edildi'))
+    .catch(e => ok(/SHA-256/i.test(e.message), 'BYOS eksik/bozuk SHA-256 reddedilir'));
+
+  // resolveByosPointer — fetch mock ile uçtan uca: sha uyuşmazlığı → red, eşleşme → içerik
+  const realFetch = globalThis.fetch;
+  const fakeBody = rnd(256);
+  globalThis.fetch = async () => new Response(fakeBody.slice(), { status: 200 });
+  try {
+    const goodSha = await C.nvSha256Hex(fakeBody);
+    await C.resolveByosPointer(await seal({ u: 'https://b.example/o', k: 'k', s: '0'.repeat(64) }), fkB)
+      .then(() => ok(false, 'uyuşmayan sha kabul edildi'))
+      .catch(e => ok(/bütünlük|SHA-256/i.test(e.message), 'BYOS SHA-256 uyuşmazlığı çözüm öncesi reddedilir'));
+    u8eq(await C.resolveByosPointer(await seal({ u: 'https://b.example/o', k: 'k', s: goodSha }), fkB),
+      fakeBody, 'BYOS doğrulanmış indirme round-trip');
+  } finally { globalThis.fetch = realFetch; }
+}
+
+{
+  // Ortak varyant hattı — 9 taban aday + deflate genişlemesi
+  const cands = [...C.contentVariantBase(rnd(64), rnd(16))];
+  ok(cands.length === 9 && cands[0].label === 'kaos×1' && cands[1].label === 'kaossuz',
+    'contentVariantBase 9 taban aday (1,0,2,3,4 + eskiJS)');
+
+  // ecMul skaler körleme — aynı token her zaman aynı kimliği üretir (körleme içseldir)
+  const idA = await C.nvlDeriveTokenIdentity('NV-TEST-123');
+  const idB = await C.nvlDeriveTokenIdentity('NV-TEST-123');
+  eq([idA.x, idA.y, idA.d], [idB.x, idB.y, idB.d], 'nvlDeriveTokenIdentity deterministik (körlemeli ecMul)');
+}
+
+if (argon2) {
+  /* decryptVaultFile ↔ openFileVariants aynı ortak hattı kullanır:
+   * v1 (HKNEVC01) dosyası iki açıcı da aynı içeriği vermeli */
+  const pw = 'varyant-parola', pp = 'pp';
+  const plain = te.encode('parite testi içeriği 0123456789');
+  const v1 = await C.encryptBytes(plain.slice(), pw, pp);
+  const viaVf = await C.decryptVaultFile(v1, { password: pw, pepper: pp }, b => b.slice());
+  const viaFv = await C.openFileVariants(v1, pw, pp, b => b.slice());
+  u8eq(viaVf, viaFv, 'decryptVaultFile ↔ openFileVariants parite (v1)');
+  u8eq(viaVf, plain, 'v1 içerik doğruluğu');
+  // EVC04 dosyası da aynı hat üzerinden açılır
+  const mk = rnd(32);
+  const v2 = await C.encryptBytesV2(plain.slice(), mk, 'parite-id');
+  const viaVf2 = await C.decryptVaultFile(v2, { mk }, b => b.slice(), 'parite-id');
+  u8eq(viaVf2, plain, 'decryptVaultFile EVC04 içerik (ortak hat)');
+} else skip('varyant paritesi (argon2 yok)');
+
+/* ── 13. Öz-test ── */
 ok(await C.selfTest() === true, 'core selfTest()');
 
 console.log(`\n${passed} geçti, ${failed} kaldı, ${skipped} atlandı`);

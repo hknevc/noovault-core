@@ -32,6 +32,17 @@ npm test          # 52 unit tests, zero external dependencies
 | v2 | `HKNEVC02` | legacy read-only | Argon2id KEK wraps MK | `magic ‖ kekSalt(16) ‖ kekIv(12) ‖ wrappedMK(48) ‖ iv(12) ‖ AES-GCM(fk, chaos(ct))` |
 | v1 | `HKNEVC01` (8 B) | legacy read-only | Argon2id(password‖pepper, salt) → 16 B key | `magic ‖ salt(16) ‖ iv(12) ‖ AES-128-GCM(chaos(pt))` |
 
+> **Security note — role of the chaos layer:** chaos scrambling is **not** a
+> confidentiality layer; security rests on `AES-256-GCM` + `Argon2id` + `HKDF`
+> alone. Scrambling is an additional **data transform** that disperses plaintext
+> patterns before GCM — its seed is derived from the same HKDF output as the
+> file key, which is why back-compat readers probe legacy round counts
+> (`0..4` + the legacy-JS lane).
+>
+> **Roadmap — `EVC05`:** the next container version will extend `AES-GCM` AAD
+> to bind the file version, file ID and the index/data context split
+> (closing context-shuffling with authenticated additional data).
+
 `EVC04` bodies are byte-identical to the `HKNEVC02` pipeline — only the magic
 differs. Pipeline order: `Argon2id KEK → MK wrap (index only) → HKDF file key
 → chaos scrambling first → AES-256-GCM`; scrambling is pre-encryption, so the
@@ -55,7 +66,7 @@ envelopes, `NVTOK001/002` vault-index envelopes, `NVBYOS1` storage pointers,
 
 ## Independent verification
 
-1. `npm test` — 61 tests cover EVC04 seal/round-trip, HKNEVC01/02/03 legacy reads,, wrong-password
+1. `npm test` — 73 tests cover EVC04 seal/round-trip, HKNEVC01/02/03 legacy reads,, wrong-password
    rejection, ECDH wrap/unwrap, PIN envelopes, BYOS config sealing, SigV4
    signature chains (checked against an independent HMAC implementation)
    and `selfTest()`.

@@ -242,10 +242,12 @@ export async function deriveKeys(password, pepper, salt) {
     type: argon2Impl().ArgonType.Argon2id
   });
   const h = res.hash instanceof Uint8Array ? res.hash : new Uint8Array(res.hash);
-  return {
+  const out = {
     aesKey: h.slice(0, 16),
     chaosSeed: h.slice(16, 32)
   };
+  h.fill(0); // ham Argon2 çıktısının tamamı RAM'de kalmasın
+  return out;
 }
 
 /** Argon2id → ham 32B KEK (v2 zarfı + token yuvası). */
@@ -336,11 +338,18 @@ export async function decryptBytes(fileBytes, password, pepper) {
   } finally {
     aesKey.fill(0);
   }
-  chaosUnscramble(plain, chaosSeed);
-  return plain;
+  try {
+    chaosUnscramble(plain, chaosSeed);
+    return plain;
+  } finally {
+    chaosSeed.fill(0);
+  }
 }
 
 /** Yalnızca AES katmanını çözer (kaos katmanı uygulanmaz) — dayanıklı açıcı ara adımı. */
+/** Yalnızca AES katmanını çözer — dönen `chaosSeed` gizli malzemedir;
+ *  çağıran varyant denemeleri bitince `.fill(0)` ile siler (contentVariants
+ *  tüketicileri otomatik yapar). */
 export async function aesDecryptOnly(fileBytes, password, pepper) {
   const salt = fileBytes.slice(8, 24);
   const nonce = fileBytes.slice(24, 36);
@@ -369,6 +378,34 @@ export async function tryInflateBytes(b) {
  * dener (0..4 kaos seviyesi × eski-JS seed × deflate × iç-içe .hknevc).
  * accept(b) → geçerli içerikse truthy, değilse null.
  */
+/* ─── Ortak içerik varyant çözümleyici ─────────────────────────────────────
+ * v1 açıcı (openFileVariants) ve v2/v4 açıcılar (decryptVaultFile /
+ * openBytesAny / openV2DataBytes) aynı aday hattını kullanır: kaos geri alma
+ * turları [1,0,2,3,4] (yaygın tur önce), eski JS-fallback turları, ardından
+ * her adayın deflate-genişletilmiş hâli. */
+
+export function* contentVariantBase(raw, chaosSeed) {
+  for (const k of [1, 0, 2, 3, 4]) {
+    const c = raw.slice();
+    for (let i = 0; i < k; i++) chaosUnscramble(c, chaosSeed);
+    yield { b: c, label: k === 0 ? 'kaossuz' : `kaos×${k}` };
+  }
+  for (let k = 1; k <= 4; k++) {
+    const c = raw.slice();
+    for (let i = 0; i < k; i++) chaosUnscrambleLegacyJS(c, chaosSeed);
+    yield { b: c, label: `eskiJS-kaos×${k}` };
+  }
+}
+
+export async function* contentVariants(raw, chaosSeed) {
+  const base = [...contentVariantBase(raw, chaosSeed)];
+  for (const c of base) yield c;
+  for (const { b, label } of base) {
+    const inf = await tryInflateBytes(b);
+    if (inf) yield { b: inf, label: `${label}+deflate` };
+  }
+}
+
 export async function openFileVariants(fileBytes, password, pepper, accept, depth = 0) {
   if (depth > 3) {
     const e = new Error('Dosya bütünlüğü bozulmuş veya anahtar hatalı.');
@@ -378,21 +415,8 @@ export async function openFileVariants(fileBytes, password, pepper, accept, dept
   const { bytes: raw, chaosSeed } = await aesDecryptOnly(fileBytes, password, pepper);
 
   const cands = [];
-  for (let k = 0; k <= 4; k++) {
-    const c = raw.slice();
-    for (let i = 0; i < k; i++) chaosUnscramble(c, chaosSeed);
-    cands.push({ b: c, label: k === 0 ? 'kaossuz' : `kaos×${k}` });
-  }
-  for (let k = 1; k <= 4; k++) {
-    const c = raw.slice();
-    for (let i = 0; i < k; i++) chaosUnscrambleLegacyJS(c, chaosSeed);
-    cands.push({ b: c, label: `eskiJS-kaos×${k}` });
-  }
-  const base = cands.slice();
-  for (const { b, label } of base) {
-    const inf = await tryInflateBytes(b);
-    if (inf) cands.push({ b: inf, label: `${label}+deflate` });
-  }
+  for await (const c of contentVariants(raw, chaosSeed)) cands.push(c);
+  chaosSeed.fill(0); // tohum adaylara işlendi — bellekte tutma
 
   for (const { b, label } of cands) {
     if (hasMagicBytes(b)) {
@@ -807,6 +831,11 @@ function _modInv(a, m) {
   while (b) { if (b & 1n) r = _m(r * x, m); x = _m(x * x, m); b >>= 1n; }
   return r;
 }
+/* NOT: ecAdd/ecMul yalnızca nvlDeriveTokenIdentity'deki deterministik
+ * skaler→genel-nokta türevi içindir (WebCrypto'nun bu işlemi yoktur —
+ * JWK içe aktarımı x,y ister). Aktif ECDH anahtar değişimi ve imzalama
+ * tamamen WebCrypto'dadır; bu fonksiyonlar başka yoldan çağrılmamalıdır.
+ * Çağrı yerinde skaler körleme uygulanır (zamanlama yan kanalı). */
 export function ecAdd(P, Q) {
   if (!P) return Q; if (!Q) return P;
   const p = P256_P;
@@ -843,7 +872,12 @@ function _bigToU8(n) {
 export async function nvlDeriveTokenIdentity(token) {
   const ikm = new Uint8Array(await hkdfDerive(_te.encode('NVN2|' + token), 'nv-nvl-identity-v2', 32));
   const d = (_u8ToBig(ikm) % (P256_N - 1n)) + 1n;
-  const [x, y] = ecMul(d, [P256_GX, P256_GY]);
+  /* Skaler körleme: (d + r·N)·G = d·G — ecMul sabit zamanlı olmadığından
+   * çalışma süresinin d'nin bitlerine sızmasını rastgele r ile kırarız.
+   * WebCrypto'nun skaler→genel-nokta türevi API'si olmadığından bu tek
+   * elle-yazılmış eğri çağrısıdır; ECDH/imza işlemleri WebCrypto'dadır. */
+  const r = _u8ToBig(_crypto.getRandomValues(new Uint8Array(16)));
+  const [x, y] = ecMul(d + r * P256_N, [P256_GX, P256_GY]);
   ikm.fill(0);
   return {
     kty: 'EC', crv: 'P-256',
@@ -1015,15 +1049,19 @@ export async function nvlUnwrapKey(wrappedJson, privJwk) {
   const ikm = await _nvUnwrapIkm(privJwk, w.epk, pq ? w.kct : null);
   const wrapKey = await hkdfDerive(ikm, pq ? PQ_INFO_R : 'nv-trf-wrap-v1', 32);
   ikm.fill(0);
-  const fk = await aesGcmRaw(wrapKey, b64ToU8(w.iv), b64ToU8(w.ct), false);
-  wrapKey.fill(0);
-  return fk; // 32B dosya anahtarı
+  try {
+    return await aesGcmRaw(wrapKey, b64ToU8(w.iv), b64ToU8(w.ct), false); // 32B dosya anahtarı
+  } finally {
+    wrapKey.fill(0); // başarısızlıkta da sarıcı anahtar RAM'de kalmasın
+  }
 }
 
 /**
  * NVTRF paketi: MAGIC(7) | iv(12) | AES-256-GCM(header + dosya)
  * header: u32le ad uzunluğu | ad | u32le mime uzunluğu | mime
  *          [| u32le flags (v3)] | u32le desc uzunluğu | desc (v2+)
+ * `fileKey` parametresi verilirse çağıranın sorumluluğundadır — fonksiyon
+ * onu `.fill(0)` ile sıfırlamaz; çağıran kullanım sonrası siler.
  */
 export async function nvlSealFile(fileBytes, name, mime, recipientPubJwk, desc, senderPubJwk, flags = 0, fileKey = null) {
   const fk = fileKey || _crypto.getRandomValues(new Uint8Array(32));
@@ -1054,7 +1092,8 @@ export async function nvlSealWithKey(fileBytes, name, mime, fileKey, desc, flags
   return blob;
 }
 
-/** NVTRF1 paketini çözüp {name, mime, bytes, fileKey} döndürür. */
+/** NVTRF1 paketini çözüp {name, mime, bytes, fileKey} döndürür —
+ *  dönen fileKey'i çağıran kullanım sonrası `.fill(0)` ile siler. */
 export async function nvlOpenBlob(blobBytes, wrappedJson, privJwk) {
   const fileKey = await nvlUnwrapKey(wrappedJson, privJwk);
   try {
@@ -1074,15 +1113,24 @@ export async function nvlOpenWithKey(blobBytes, fileKey) {
   }
   const iv = b.slice(TRF_MAGIC.length, TRF_MAGIC.length + 12);
   const pl = await aesGcmRaw(fileKey, iv, b.slice(TRF_MAGIC.length + 12), false);
+  /* Başlık uzunluk alanları kullanılmadan önce tampon sınırlarına karşı
+   * doğrulanır — RangeError değil kontrollü biçim hatası. */
+  const bad = () => new Error('NVTRF paketi bozuk (başlık/uzunluk sınırı).');
+  const LIM = 1 << 20; // ad/mime/açıklama alanları için üst sınır 1 MiB
+  if (pl.length < 8) throw bad();
   const dv = new DataView(pl.buffer, pl.byteOffset);
   const nl = dv.getUint32(0, true);
+  if (nl > LIM || pl.length < 8 + nl + 4) throw bad();
   const ml = dv.getUint32(4 + nl, true);
+  if (ml > LIM || pl.length < 8 + nl + ml + 4) throw bad();
   const name = _td.decode(pl.slice(4, 4 + nl));
   const mime = _td.decode(pl.slice(8 + nl, 8 + nl + ml));
   let desc = '', flags = 0, off = 8 + nl + ml;
-  if (isV3) { flags = dv.getUint32(off, true); off += 4; }
+  if (isV3) { if (pl.length < off + 4) throw bad(); flags = dv.getUint32(off, true); off += 4; }
   if (isV2 || isV3) {
+    if (pl.length < off + 4) throw bad();
     const dl = dv.getUint32(off, true);
+    if (dl > LIM || pl.length < off + 4 + dl) throw bad();
     desc = _td.decode(pl.slice(off + 4, off + 4 + dl));
     off += 4 + dl;
   }
@@ -1105,11 +1153,84 @@ export async function nvlSealByosPointer(pointer, fileKey) {
   out.set(BYOS_MAGIC, 0); out.set(iv, BYOS_MAGIC.length); out.set(ct, BYOS_MAGIC.length + 12);
   return out;
 }
+/* BYOS indirme korumaları — https-only + özel/loopback reddi + boyut sınırı +
+ * SHA-256 sabit-zamanlı doğrulama. `nvlOpenByosPointer` `u`/`s` alanlarını
+ * burada doğrular; indirici tarafı da `resolveByosPointer` üzerinden aynı
+ * korumalarla çeker. */
+export const BYOS_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB tek nesne üst sınırı
+
+export function checkByosUrl(u) {
+  let url;
+  try { url = new URL(String(u)); } catch { throw new Error('BYOS adresi geçersiz.'); }
+  if (url.protocol !== 'https:') throw new Error('BYOS adresi yalnızca https:// olabilir.');
+  if (url.username || url.password) throw new Error('BYOS adresi kimlik bilgisi içeremez.');
+  const h = url.hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')
+    || h === '[::1]' || h === '::1'
+    || /^(127\.|10\.|0\.|169\.254\.|192\.168\.)/.test(h)
+    || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)) {
+    throw new Error('BYOS adresi yerel/özel ağ hedefi olamaz.');
+  }
+  return url;
+}
+
+/** Sabit zamanlı hex karşılaştırma — erken çıkış yok. */
+export function ctEqHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
 export async function nvlOpenByosPointer(b, fileKey) {
   if (!nvlIsByosPointer(b)) throw new Error('NVBYOS1 işaretçisi bekleniyor.');
   const iv = b.slice(BYOS_MAGIC.length, BYOS_MAGIC.length + 12);
   const js = await aesGcmRaw(fileKey, iv, b.slice(BYOS_MAGIC.length + 12), false);
-  return JSON.parse(_td.decode(js)); // {u: presigned GET url, k: objectKey, s: sha256}
+  const ptr = JSON.parse(_td.decode(js)); // {u: presigned GET url, k: objectKey, s: sha256 hex}
+  checkByosUrl(ptr.u);                                   // https + özel-ağ reddi
+  if (!/^[0-9a-fA-F]{64}$/.test(String(ptr.s || ''))) {    // sha256 zorunlu
+    throw new Error('BYOS işaretçisinde geçerli SHA-256 özeti yok.');
+  }
+  return ptr;
+}
+
+/** Boyut sınırlı + gerçek bayt sayaçlı BYOS indirme (akış üzerinden). */
+export async function fetchByosBytes(u) {
+  const url = checkByosUrl(u);
+  const r = await fetch(url.href);
+  if (!r.ok) throw new Error('BYOS paketi indirilemedi: HTTP ' + r.status);
+  const cl = Number(r.headers.get('content-length') || 0);
+  if (cl > BYOS_MAX_BYTES) throw new Error('BYOS paketi boyut sınırını aşıyor.');
+  if (r.body && r.body.getReader) {
+    const rd = r.body.getReader();
+    const parts = []; let n = 0;
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (done) break;
+      n += value.byteLength;
+      if (n > BYOS_MAX_BYTES) { try { rd.cancel(); } catch { } throw new Error('BYOS paketi boyut sınırını aşıyor.'); }
+      parts.push(value);
+    }
+    const out = new Uint8Array(n); let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  const buf = new Uint8Array(await r.arrayBuffer());
+  if (buf.byteLength > BYOS_MAX_BYTES) throw new Error('BYOS paketi boyut sınırını aşıyor.');
+  return buf;
+}
+
+/** İşaretçi aç + doğrulanmış indir + SHA-256 sabit zamanlı eşleştir.
+ *  Eşleşmezse çözümleyiciye asla ulaşmaz. */
+export async function resolveByosPointer(blob, fileKey) {
+  const ptr = await nvlOpenByosPointer(blob, fileKey);
+  const data = await fetchByosBytes(ptr.u);
+  const sum = (await nvSha256Hex(data)).toLowerCase();
+  if (!ctEqHex(sum, String(ptr.s).toLowerCase())) {
+    data.fill(0);
+    throw new Error('BYOS bütünlük doğrulaması başarısız (SHA-256 uyuşmuyor).');
+  }
+  return data;
 }
 
 /* ─── Konuk linki anahtar zarfları (NVDP1/NVDP2) ──────────────────────────── */
@@ -1212,12 +1333,12 @@ export async function decryptVaultFile(fileBytes, creds, accept = b => b, id = '
   if (hasV2FamilyBytes(fileBytes)) {
     if (!creds.mk) throw new Error('v2 dosya için ana anahtar gerekli (oturum yok).');
     const { bytes: raw, chaosSeed } = await aesDecryptV2(fileBytes, creds.mk, id);
-    for (const k of [1, 0, 2]) {
-      const c = raw.slice();
-      for (let i = 0; i < k; i++) chaosUnscramble(c, chaosSeed);
-      const out = accept(c);
-      if (out != null) return out;
-    }
+    try {
+      for await (const { b } of contentVariants(raw, chaosSeed)) {
+        const out = accept(b);
+        if (out != null) return out;
+      }
+    } finally { chaosSeed.fill(0); }
     throw new Error('v2 içerik varyantları uymadı.');
   }
   return openFileVariants(fileBytes, creds.password || '', creds.pepper || '', accept);
